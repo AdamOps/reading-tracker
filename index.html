@@ -66,12 +66,22 @@
   .rb { min-width:2.6rem; padding:.5rem 0; text-align:center; }
   textarea { display:block; width:100%; box-sizing:border-box; min-height:5rem; margin-top:.4rem; font:inherit;
              padding:.6rem; border-radius:.5rem; border:1px solid var(--line); background:var(--bg); color:var(--ink); }
+  li.tap { cursor:pointer; }
+  .stats { display:grid; grid-template-columns:repeat(4, 1fr); gap:.5rem; margin-bottom:1rem; }
+  .stat { background:var(--card); border:1px solid var(--line); border-radius:.75rem; padding:.6rem .3rem; text-align:center; }
+  .stat strong { display:block; font:600 1.25rem Georgia,serif; }
+  .stat span { font-size:.75rem; color:var(--mute); }
+  #detailView h2 { font:600 1.3rem Georgia,serif; margin:.25rem 0; }
+  #detailView h3 { font:600 1rem system-ui,sans-serif; margin:1.25rem 0 .25rem; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:.75rem; padding:.9rem; margin-top:.75rem; }
+  ul.hist { display:block; margin:0; }
+  .hist li { background:none; border:0; border-radius:0; border-bottom:1px solid var(--line); padding:.6rem 0; }
 </style>
 </head>
 <body>
 <main>
   <h1>Reading tracker</h1>
-  <div class="tabs"><button type="button" class="tab" id="tabReading"></button><button type="button" class="tab" id="tabDone"></button></div>
+  <div class="tabs" id="tabs"><button type="button" class="tab" id="tabReading"></button><button type="button" class="tab" id="tabDone"></button></div>
   <div id="readingView">
 
   <!-- Barcode scanner: button, live camera view and a status line -->
@@ -91,7 +101,8 @@
   </form>
   <ul id="list"></ul>
   </div>
-  <div id="doneView" hidden><ul id="doneList"></ul></div>
+  <div id="doneView" hidden><div class="stats" id="stats"></div><ul id="doneList"></ul></div>
+  <div id="detailView" hidden></div>
 </main>
 <dialog id="finish">
   <h2 id="finishTitle"></h2>
@@ -105,13 +116,17 @@
 
 <script>
   // 3. BEHAVIOUR. The "database" is one array, saved in the browser's localStorage.
-  // Each book: { title, pages, page, status: 'reading' | 'finished', finished, rating (0 to 10 or null), review }
+  // Book: { id, title, pages, page, status: 'reading' | 'finished', finished, rating (0 to 10 or null), review,
+  //         log: [{ t: ISO date-time, page, delta (pages read in this update), note (mid-read review or null) }] }
   const KEY = 'reading-prototype-v1';
   const $ = (id) => document.getElementById(id);
+  const newId = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now() + '-' + Math.random().toString(16).slice(2));
 
   function load() {
-    try { return JSON.parse(localStorage.getItem(KEY)) || []; }
-    catch (e) { return []; }                      // storage can be empty or blocked
+    let list = [];
+    try { list = JSON.parse(localStorage.getItem(KEY)) || []; } catch (e) {}   // storage can be empty or blocked
+    list.forEach((b) => { b.id = b.id || newId(); b.log = b.log || []; });     // upgrade books saved by older versions
+    return list;
   }
   function save() {
     try { localStorage.setItem(KEY, JSON.stringify(books)); } catch (e) {}
@@ -119,6 +134,7 @@
 
   let books = load();
   let tab = 'reading';          // which tab is showing: 'reading' or 'done'
+  let viewing = null;           // id of the book whose detail screen is open
   let finishing = null;         // the book whose completion screen is open
   let pickedRating = null;
 
@@ -130,10 +146,48 @@
   }
   const today = () => new Date().toLocaleDateString('en-CA');          // YYYY-MM-DD, local time
   const fmtDate = (iso) => new Date(iso).toLocaleDateString('en-GB', { day:'numeric', month:'short', year:'numeric' });
-  const remove = (b) => { books.splice(books.indexOf(b), 1); save(); render(); };
+  const fmtTime = (iso) => new Date(iso).toLocaleString('en-GB',
+    { day:'numeric', month:'short', year:'numeric', hour:'2-digit', minute:'2-digit' });
+  const pctOf = (b) => Math.min(100, Math.round(100 * b.page / b.pages));
+
+  // Detail screens get their own entry in the browser history, so the phone's back button returns to the list
+  function openBook(b) {
+    viewing = b.id;
+    try { history.pushState({ b: 1 }, ''); } catch (e) {}
+    render();
+  }
+  function closeBook() {
+    if (history.state && history.state.b) history.back();        // triggers popstate below
+    else { viewing = null; render(); }
+  }
+  window.addEventListener('popstate', () => { viewing = null; render(); });
+
+  function removeBook(b) {
+    if (!confirm('Remove this book and its history?')) return;
+    books.splice(books.indexOf(b), 1); viewing = null; save(); render();
+  }
+
+  // Pages read today, this week (from Monday), this month and this year: the sum of logged updates
+  function pagesRead() {
+    const now = new Date();
+    const day = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const week = new Date(day); week.setDate(day.getDate() - ((day.getDay() + 6) % 7));
+    const month = new Date(now.getFullYear(), now.getMonth(), 1), year = new Date(now.getFullYear(), 0, 1);
+    const sum = { day: 0, week: 0, month: 0, year: 0 };
+    books.forEach((b) => b.log.forEach((e) => {
+      const t = new Date(e.t);
+      if (t >= year) sum.year += e.delta;
+      if (t >= month) sum.month += e.delta;
+      if (t >= week) sum.week += e.delta;
+      if (t >= day) sum.day += e.delta;
+    }));
+    return sum;
+  }
 
   // Redraw everything from the data. Call it after every change.
   function render() {
+    const cur = viewing && books.find((b) => b.id === viewing);
+    if (viewing && !cur) viewing = null;
     const reading = books.filter((b) => b.status !== 'finished');
     const done = books.filter((b) => b.status === 'finished')
       .sort((x, y) => (y.finished || '').localeCompare(x.finished || ''));
@@ -141,39 +195,28 @@
     $('tabDone').textContent = 'Completed (' + done.length + ')';
     $('tabReading').setAttribute('aria-pressed', tab === 'reading');
     $('tabDone').setAttribute('aria-pressed', tab === 'done');
-    $('readingView').hidden = tab !== 'reading';
-    $('doneView').hidden = tab !== 'done';
+    $('tabs').hidden = !!cur;
+    $('detailView').hidden = !cur;
+    $('readingView').hidden = !!cur || tab !== 'reading';
+    $('doneView').hidden = !!cur || tab !== 'done';
+    if (cur) { drawDetail(cur); return; }
     drawReading(reading);
     drawDone(done);
+    drawStats();
   }
 
-  function setPage(b, n) {
-    b.page = Math.max(0, Math.min(b.pages, n));
-    save(); render();
-    if (b.page >= b.pages) openFinish(b);         // last page reached: ask for rating and review
-  }
-
+  // Home list: only title, page and percentage. Tap a book to open it.
   function drawReading(list) {
     const ul = $('list'); ul.textContent = '';
     if (!list.length) { ul.append(el('p', { className:'mute' }, 'Nothing in progress. Add a book above.')); return; }
     list.forEach((b) => {
-      const pct = Math.min(100, Math.round(100 * b.page / b.pages));
-      const li = el('li');
+      const li = el('li', { className:'tap' });
       li.append(el('strong', {}, b.title));
-      li.append(el('div', { className:'mute' }, `Page ${b.page} of ${b.pages} (${pct}%)`));
+      li.append(el('div', { className:'mute' }, `Page ${b.page} of ${b.pages} (${pctOf(b)}%)`));
       const bar = el('div', { className:'bar' }), fill = el('div');
-      fill.style.width = pct + '%'; bar.append(fill); li.append(bar);
-
-      const row = el('div', { className:'row' });
-      const input = el('input', { type:'number', min:0, max:b.pages, value:b.page });
-      input.addEventListener('change', () => setPage(b, Number(input.value) || 0));
-      const plus = el('button', {}, '+10 pages');
-      plus.addEventListener('click', () => setPage(b, b.page + 10));
-      const fin = el('button', {}, 'Completed');
-      fin.addEventListener('click', () => openFinish(b));
-      const del = el('button', {}, 'Remove');
-      del.addEventListener('click', () => remove(b));
-      row.append(input, plus, fin, del); li.append(row); ul.append(li);
+      fill.style.width = pctOf(b) + '%'; bar.append(fill); li.append(bar);
+      li.addEventListener('click', () => openBook(b));
+      ul.append(li);
     });
   }
 
@@ -181,23 +224,88 @@
     const ul = $('doneList'); ul.textContent = '';
     if (!list.length) { ul.append(el('p', { className:'mute' }, 'No completed books yet.')); return; }
     list.forEach((b) => {
-      const li = el('li'), top = el('div', { className:'top' }), left = el('div');
+      const li = el('li', { className:'tap' }), top = el('div', { className:'top' }), left = el('div');
       left.append(el('strong', {}, b.title));
       left.append(el('div', { className:'mute' }, b.pages + ' pages' + (b.finished ? ', finished ' + fmtDate(b.finished) : '')));
       top.append(left, b.rating == null ? el('div', { className:'score none' }, 'Not rated')
                                         : el('div', { className:'score' }, b.rating + '/10'));
       li.append(top);
-      if (b.review) li.append(el('p', { className:'review' }, b.review));
-
-      const row = el('div', { className:'row' });
-      const edit = el('button', {}, 'Edit rating and review');
-      edit.addEventListener('click', () => openFinish(b));
-      const back = el('button', {}, 'Back to reading');
-      back.addEventListener('click', () => { b.status = 'reading'; b.finished = null; tab = 'reading'; save(); render(); });
-      const del = el('button', {}, 'Remove');
-      del.addEventListener('click', () => remove(b));
-      row.append(edit, back, del); li.append(row); ul.append(li);
+      li.addEventListener('click', () => openBook(b));
+      ul.append(li);
     });
+  }
+
+  function drawStats() {
+    const s = pagesRead(), box = $('stats'); box.textContent = '';
+    [['Today', s.day], ['This week', s.week], ['This month', s.month], ['This year', s.year]].forEach(([label, n]) => {
+      const d = el('div', { className:'stat' });
+      d.append(el('strong', {}, Math.max(0, n).toLocaleString('en-GB')), el('span', {}, label));
+      box.append(d);
+    });
+  }
+
+  // Detail screen: update controls (while reading), final review (when finished) and the full history
+  function drawDetail(b) {
+    const box = $('detailView'); box.textContent = '';
+    const back = el('button', {}, '← Back'); back.addEventListener('click', closeBook);
+    box.append(back, el('h2', {}, b.title));
+    box.append(el('div', { className:'mute' }, `Page ${b.page} of ${b.pages} (${pctOf(b)}%)`));
+    const bar = el('div', { className:'bar' }), fill = el('div');
+    fill.style.width = pctOf(b) + '%'; bar.append(fill); box.append(bar);
+
+    if (b.status !== 'finished') {
+      const card = el('div', { className:'card' });
+      card.append(el('strong', {}, 'Update your page'));
+      const row = el('div', { className:'row' });
+      const input = el('input', { type:'number', min:0, max:b.pages, value:b.page });
+      row.append(input);
+      [1, 10, 100].forEach((n) => {
+        const btn = el('button', { type:'button' }, '+' + n);
+        btn.addEventListener('click', () => { input.value = Math.min(b.pages, (Number(input.value) || 0) + n); });
+        row.append(btn);
+      });
+      const note = el('textarea', { placeholder:'Mid-read review (optional): how is the book going?' });
+      const saveBtn = el('button', { className:'primary' }, 'Save update');
+      saveBtn.addEventListener('click', () => updatePage(b, Number(input.value) || 0, note.value.trim()));
+      const row2 = el('div', { className:'row' });
+      const fin = el('button', {}, 'Completed'); fin.addEventListener('click', () => openFinish(b));
+      const del = el('button', {}, 'Remove'); del.addEventListener('click', () => removeBook(b));
+      row2.append(fin, del);
+      card.append(row, note, el('div', { className:'row' }, ''), row2);
+      card.children[3].append(saveBtn);
+      box.append(card);
+    } else {
+      box.append(el('h3', {}, 'Final review'));
+      const head = b.rating == null ? 'Not rated' : 'Rating: ' + b.rating + '/10';
+      box.append(el('div', { className:'score' }, head));
+      box.append(b.review ? el('p', { className:'review' }, b.review) : el('p', { className:'mute' }, 'No final review written.'));
+      const row = el('div', { className:'row' });
+      const edit = el('button', {}, 'Edit rating and review'); edit.addEventListener('click', () => openFinish(b));
+      const reopen = el('button', {}, 'Back to reading');
+      reopen.addEventListener('click', () => { b.status = 'reading'; b.finished = null; save(); render(); });
+      const del = el('button', {}, 'Remove'); del.addEventListener('click', () => removeBook(b));
+      row.append(edit, reopen, del); box.append(row);
+    }
+
+    box.append(el('h3', {}, 'History'));
+    const ul = el('ul', { className:'hist' });
+    if (!b.log.length) ul.append(el('li', { className:'mute' }, 'No page updates logged yet.'));
+    b.log.slice().reverse().forEach((e) => {
+      const li = el('li');
+      li.append(el('div', { className:'mute' }, fmtTime(e.t) + ': page ' + e.page + (e.delta ? ' (' + (e.delta > 0 ? '+' : '') + e.delta + ')' : '')));
+      if (e.note) li.append(el('p', { className:'review' }, e.note));
+      ul.append(li);
+    });
+    box.append(ul);
+  }
+
+  // Saving an update logs it (date, page, pages read, optional mid-read review)
+  function updatePage(b, n, note) {
+    n = Math.max(0, Math.min(b.pages, n));
+    if (n === b.page && !note) return;
+    b.log.push({ t: new Date().toISOString(), page: n, delta: n - b.page, note: note || null });
+    b.page = n; save(); render();
+    if (n >= b.pages) openFinish(b);              // last page reached: ask for rating and review
   }
 
   // The completion screen: a dialog with a 0 to 10 rating and a short review, both optional
@@ -221,9 +329,14 @@
   $('saveFinish').addEventListener('click', () => {
     const b = finishing;
     if (!b) return;
+    const first = b.status !== 'finished';
+    if (b.page < b.pages)                          // the remaining pages count as read now
+      b.log.push({ t: new Date().toISOString(), page: b.pages, delta: b.pages - b.page, note: null });
     b.status = 'finished'; b.page = b.pages; b.finished = b.finished || today();
     b.rating = pickedRating; b.review = $('review').value.trim() || null;
-    finishing = null; dlg.close(); tab = 'done'; save(); render();
+    finishing = null; dlg.close();
+    if (first) { viewing = null; tab = 'done'; }
+    save(); render();
   });
   $('cancelFinish').addEventListener('click', () => { finishing = null; dlg.close(); });
 
@@ -235,7 +348,7 @@
     const title = $('title').value.trim();
     const pages = Number($('pages').value);
     if (!title || !pages) return;
-    books.unshift({ title, pages, page: 0, status: 'reading', finished: null, rating: null, review: null });
+    books.unshift({ id: newId(), title, pages, page: 0, status: 'reading', finished: null, rating: null, review: null, log: [] });
     tab = 'reading'; save(); render();
     e.target.reset();
   });
