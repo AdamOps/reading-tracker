@@ -41,7 +41,14 @@
   .bar { height:.5rem; background:var(--line); border-radius:1rem; overflow:hidden; margin-top:.5rem; }
   .bar div { height:100%; background:var(--accent); }
   .mute { color:var(--mute); font-size:.9rem; }
-  #cam { width:100%; border-radius:.75rem; background:#000; margin-bottom:.5rem; }
+  #camwrap { position:relative; margin-bottom:.5rem; overflow:hidden; border-radius:.75rem; }
+  #cam { width:100%; display:block; background:#000; }
+  .guide { position:absolute; left:10%; top:32.5%; width:80%; height:35%; border:2px solid #fff;
+           border-radius:.5rem; box-shadow:0 0 0 999px rgba(0,0,0,.45); pointer-events:none; }
+  #zoomrow { display:flex; gap:.75rem; align-items:center; margin-bottom:.5rem; }
+  #zoom { flex:1; width:auto; padding:0; }
+  #log { white-space:pre-line; margin:.25rem 0 .75rem; }
+  .ok { color:var(--accent); font-weight:600; }
   #scan { margin-bottom:.5rem; }
 </style>
 </head>
@@ -53,8 +60,10 @@
   <button type="button" id="scan">Scan barcode</button>
   <button type="button" id="photo">Scan from photo</button>
   <input type="file" id="file" accept="image/*" capture="environment" hidden>
-  <video id="cam" playsinline muted hidden></video>
+  <div id="camwrap" hidden><video id="cam" playsinline muted></video><div class="guide"></div></div>
+  <div id="zoomrow" hidden><label class="mute" for="zoom">Zoom</label><input id="zoom" type="range"></div>
   <p class="mute" id="scanmsg"></p>
+  <div class="mute" id="log"></div>
 
   <!-- 2. STRUCTURE: a form to add a book, and an empty list that JavaScript fills -->
   <form id="add">
@@ -131,42 +140,72 @@
     e.target.reset();
   });
 
-  // 4. BARCODE SCANNER. Chrome on Android has a built-in BarcodeDetector.
+  // 4. BARCODE SCANNER. Only the framed area of the camera image is checked for a barcode.
   const scanBtn = document.getElementById('scan');
+  const wrap = document.getElementById('camwrap');
   const cam = document.getElementById('cam');
   const msg = document.getElementById('scanmsg');
-  let stream = null;
+  const logBox = document.getElementById('log');
+  const zoomRow = document.getElementById('zoomrow');
+  const zoomInput = document.getElementById('zoom');
+  const CROP = { w: 0.8, h: 0.35 };        // must match the .guide frame in the CSS
+  const crop = document.createElement('canvas');
+  let stream = null, track = null;
+
+  function say(text, cls) { msg.textContent = text; msg.className = 'mute ' + (cls || ''); }
+  function log(text) { logBox.textContent += (logBox.textContent ? '\n' : '') + text; }
 
   function stopScan() {
     if (stream) stream.getTracks().forEach((t) => t.stop());
-    stream = null; cam.hidden = true; scanBtn.textContent = 'Scan barcode';
+    stream = null; track = null; wrap.hidden = true; zoomRow.hidden = true;
+    scanBtn.textContent = 'Scan barcode';
   }
 
   scanBtn.addEventListener('click', async () => {
-    if (stream) { stopScan(); return; }
-    if (!('BarcodeDetector' in window)) {
-      msg.textContent = 'This browser has no built-in barcode scanner. Type the details instead.';
-      return;
-    }
+    if (stream) { stopScan(); say(''); return; }
+    logBox.textContent = '';
+    if (!('BarcodeDetector' in window)) { say('This browser has no barcode scanner. Type the details instead.'); return; }
     try {
-      stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
-    } catch (e) {
-      msg.textContent = 'Camera not available here (' + e.name + ').';
-      return;
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: 'environment', width: { ideal: 1920 }, height: { ideal: 1080 } } });
+    } catch (e) { say('Camera not available here (' + e.name + ').'); return; }
+    track = stream.getVideoTracks()[0];
+
+    // Where the camera allows it: continuous focus, and a starting zoom of 2x with a slider
+    const caps = track.getCapabilities ? track.getCapabilities() : {};
+    const adv = {};
+    if (caps.focusMode && caps.focusMode.includes('continuous')) adv.focusMode = 'continuous';
+    if (caps.zoom) {
+      zoomInput.min = caps.zoom.min; zoomInput.max = caps.zoom.max; zoomInput.step = caps.zoom.step || 0.1;
+      zoomInput.value = adv.zoom = Math.min(caps.zoom.max, Math.max(caps.zoom.min, 2));
+      zoomRow.hidden = false;
     }
-    cam.srcObject = stream; cam.hidden = false; await cam.play();
+    try { await track.applyConstraints({ advanced: [adv] }); } catch (e) {}
+
+    cam.srcObject = stream; wrap.hidden = false; await cam.play();
     scanBtn.textContent = 'Stop scanning';
-    msg.textContent = 'Point the camera at the barcode on the back of the book.';
+    say('Scanning: put the barcode inside the frame.');
     const detector = new BarcodeDetector({ formats: ['ean_13'] });
+
     const loop = async () => {
       if (!stream) return;
-      try {
-        const found = await detector.detect(cam);
-        if (found.length) { const isbn = found[0].rawValue; stopScan(); gotIsbn(isbn); return; }
-      } catch (e) {}
-      setTimeout(loop, 300);                         // try again 3 times a second
+      const vw = cam.videoWidth, vh = cam.videoHeight;
+      if (vw) {
+        const sw = Math.round(vw * CROP.w), sh = Math.round(vh * CROP.h);
+        crop.width = sw; crop.height = sh;
+        crop.getContext('2d').drawImage(cam, (vw - sw) / 2, (vh - sh) / 2, sw, sh, 0, 0, sw, sh);
+        try {
+          const found = await detector.detect(crop);
+          const hit = found.find((f) => /^97[89]\d{10}$/.test(f.rawValue));  // book barcodes only
+          if (hit) { stopScan(); onDetected(hit.rawValue); return; }
+        } catch (e) {}
+      }
+      setTimeout(loop, 120);
     };
     loop();
+  });
+  zoomInput.addEventListener('input', () => {
+    if (track) track.applyConstraints({ advanced: [{ zoom: Number(zoomInput.value) }] }).catch(() => {});
   });
 
   // Fallback: take a photo with the phone's camera app, then read the barcode from the picture
@@ -174,29 +213,83 @@
   document.getElementById('file').addEventListener('change', async (e) => {
     const file = e.target.files[0];
     if (!file) return;
-    if (!('BarcodeDetector' in window)) { msg.textContent = 'This browser has no built-in barcode scanner.'; return; }
-    msg.textContent = 'Reading barcode from photo…';
+    logBox.textContent = '';
+    if (!('BarcodeDetector' in window)) { say('This browser has no barcode scanner.'); return; }
+    say('Reading barcode from photo…');
     try {
       const bitmap = await createImageBitmap(file);
       const found = await new BarcodeDetector({ formats: ['ean_13'] }).detect(bitmap);
-      if (found.length) gotIsbn(found[0].rawValue);
-      else msg.textContent = 'No barcode found. Try again, closer and in good light.';
-    } catch (err) { msg.textContent = 'Could not read that photo.'; }
+      const hit = found.find((f) => /^97[89]\d{10}$/.test(f.rawValue));
+      if (hit) onDetected(hit.rawValue);
+      else say('No book barcode found. Try again, closer and in good light.');
+    } catch (err) { say('Could not read that photo.'); }
     e.target.value = '';
   });
 
-  // 5. LOOKUP. A real app would query Open Library or Google Books with the ISBN.
-  async function gotIsbn(isbn) {
-    msg.textContent = 'Scanned ISBN ' + isbn + '. Looking up details…';
+  // 5. BARCODE FOUND: confirm clearly, then ask every source at once and show what each one says
+  function onDetected(isbn) {
+    if (navigator.vibrate) navigator.vibrate(80);
+    say('✓ Barcode detected: ' + isbn, 'ok');
+    lookup(isbn);
+  }
+
+  async function getJson(url) {
+    const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 8000);
     try {
-      const res = await fetch('https://openlibrary.org/isbn/' + isbn + '.json');
-      const book = await res.json();
-      document.getElementById('title').value = book.title || '';
-      if (book.number_of_pages) document.getElementById('pages').value = book.number_of_pages;
-      msg.textContent = 'Found: ' + (book.title || isbn) + '. Check the details, then tap Add book.';
-    } catch (e) {
-      msg.textContent = 'Scanned ISBN ' + isbn + ', but the lookup failed here. Fill in the title and pages by hand.';
+      const res = await fetch(url, { signal: ctl.signal });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      return await res.json();
+    } finally { clearTimeout(timer); }
+  }
+
+  // Each source returns { title, authors, pages } or nothing. Order = preference.
+  const SOURCES = [
+    { name: 'Google Books', run: async (isbn) => {
+        const d = await getJson('https://www.googleapis.com/books/v1/volumes?q=isbn:' + isbn);
+        const v = d.items && d.items[0] && d.items[0].volumeInfo;
+        return v && { title: v.title + (v.subtitle ? ': ' + v.subtitle : ''), authors: v.authors, pages: v.pageCount };
+    } },
+    { name: 'Open Library (this edition)', run: async (isbn) => {
+        const b = await getJson('https://openlibrary.org/isbn/' + isbn + '.json');
+        return { title: b.title, pages: b.number_of_pages };
+    } },
+    { name: 'Open Library (any edition)', approx: true, run: async (isbn) => {
+        const d = await getJson('https://openlibrary.org/search.json?isbn=' + isbn +
+                                '&fields=title,author_name,number_of_pages_median&limit=1');
+        const b = d.docs && d.docs[0];
+        return b && { title: b.title, authors: b.author_name, pages: b.number_of_pages_median };
+    } },
+  ];
+
+  async function lookup(isbn) {
+    const t0 = performance.now();
+    log('Looking up details…');
+    const results = await Promise.all(SOURCES.map(async (src) => {
+      const t = performance.now();
+      const secs = () => ' (' + ((performance.now() - t) / 1000).toFixed(1) + ' s)';
+      try {
+        const r = await src.run(isbn);
+        log(src.name + ': ' + (r ? 'found' + (r.pages ? ', ' + r.pages + ' pages' : ', no page count') : 'no match') + secs());
+        return r ? Object.assign({ src }, r) : null;
+      } catch (e) {
+        log(src.name + ': failed, ' + (e.name === 'AbortError' ? 'timed out' : e.message) + secs());
+        return null;
+      }
+    }));
+    const found = results.filter(Boolean);
+    const withTitle = found.find((r) => r.title), withPages = found.find((r) => r.pages);
+    if (withTitle) document.getElementById('title').value = withTitle.title;
+    if (withPages) document.getElementById('pages').value = withPages.pages;
+    const total = ((performance.now() - t0) / 1000).toFixed(1) + ' s';
+    if (!withTitle) {
+      say('✓ Barcode ' + isbn + ' read, but no source knows this book (' + total + '). Type the details by hand.');
       document.getElementById('title').focus();
+    } else if (!withPages) {
+      say('Found "' + withTitle.title + '" but no page count (' + total + '). Enter the pages by hand.', 'ok');
+      document.getElementById('pages').focus();
+    } else {
+      say('Found "' + withTitle.title + '", ' + withPages.pages + ' pages' + (withPages.src.approx ? ' (approximate)' : '') +
+          ' (' + total + '). Check, then tap Add book.', 'ok');
     }
   }
 
