@@ -50,11 +50,29 @@
   #log { white-space:pre-line; margin:.25rem 0 .75rem; }
   .ok { color:var(--accent); font-weight:600; }
   #scan { margin-bottom:.5rem; }
+  .row { flex-wrap:wrap; }
+  .tabs { display:flex; gap:.5rem; margin-bottom:1rem; }
+  .tab { flex:1; }
+  .tab[aria-pressed="true"], .rb[aria-pressed="true"] { background:var(--accent); color:var(--accent-ink); border-color:var(--accent); }
+  .top { display:flex; justify-content:space-between; gap:1rem; }
+  .score { font:600 1.1rem Georgia,serif; white-space:nowrap; }
+  .score.none { font:.9rem system-ui,sans-serif; color:var(--mute); }
+  .review { color:var(--mute); font-style:italic; margin:.5rem 0 0; white-space:pre-wrap; }
+  dialog { width:min(30rem, calc(100% - 2rem)); box-sizing:border-box; border:1px solid var(--line);
+           border-radius:1rem; background:var(--card); color:var(--ink); padding:1.1rem; }
+  dialog::backdrop { background:rgba(0,0,0,.5); }
+  dialog h2 { font:600 1.2rem Georgia,serif; margin:0 0 .25rem; }
+  #rate { display:flex; flex-wrap:wrap; gap:.4rem; margin:.5rem 0 1rem; }
+  .rb { min-width:2.6rem; padding:.5rem 0; text-align:center; }
+  textarea { display:block; width:100%; box-sizing:border-box; min-height:5rem; margin-top:.4rem; font:inherit;
+             padding:.6rem; border-radius:.5rem; border:1px solid var(--line); background:var(--bg); color:var(--ink); }
 </style>
 </head>
 <body>
 <main>
-  <h1>Reading now</h1>
+  <h1>Reading tracker</h1>
+  <div class="tabs"><button type="button" class="tab" id="tabReading"></button><button type="button" class="tab" id="tabDone"></button></div>
+  <div id="readingView">
 
   <!-- Barcode scanner: button, live camera view and a status line -->
   <button type="button" id="scan">Scan barcode</button>
@@ -72,11 +90,24 @@
     <button class="primary">Add book</button>
   </form>
   <ul id="list"></ul>
+  </div>
+  <div id="doneView" hidden><ul id="doneList"></ul></div>
 </main>
+<dialog id="finish">
+  <h2 id="finishTitle"></h2>
+  <p class="mute">Rating and review are both optional.</p>
+  <strong>Rating (0 to 10)</strong>
+  <div id="rate"></div>
+  <label for="review"><strong>Short review</strong></label>
+  <textarea id="review" placeholder="A few words about the book"></textarea>
+  <div class="row"><button class="primary" id="saveFinish">Save</button><button id="cancelFinish">Cancel</button></div>
+</dialog>
 
 <script>
   // 3. BEHAVIOUR. The "database" is one array, saved in the browser's localStorage.
+  // Each book: { title, pages, page, status: 'reading' | 'finished', finished, rating (0 to 10 or null), review }
   const KEY = 'reading-prototype-v1';
+  const $ = (id) => document.getElementById(id);
 
   function load() {
     try { return JSON.parse(localStorage.getItem(KEY)) || []; }
@@ -86,57 +117,126 @@
     try { localStorage.setItem(KEY, JSON.stringify(books)); } catch (e) {}
   }
 
-  let books = load();                              // [{title, pages, page}, ...]
+  let books = load();
+  let tab = 'reading';          // which tab is showing: 'reading' or 'done'
+  let finishing = null;         // the book whose completion screen is open
+  let pickedRating = null;
 
-  // Small helper to create an element with text and attributes
   function el(tag, attrs = {}, text = '') {
     const node = document.createElement(tag);
     Object.assign(node, attrs);
     node.textContent = text;
     return node;
   }
+  const today = () => new Date().toLocaleDateString('en-CA');          // YYYY-MM-DD, local time
+  const fmtDate = (iso) => new Date(iso).toLocaleDateString('en-GB', { day:'numeric', month:'short', year:'numeric' });
+  const remove = (b) => { books.splice(books.indexOf(b), 1); save(); render(); };
 
-  // Draw the whole list from the data. Call it after every change.
+  // Redraw everything from the data. Call it after every change.
   function render() {
-    const list = document.getElementById('list');
-    list.textContent = '';
-    if (!books.length) {
-      list.append(el('p', { className:'mute' }, 'No books yet. Add one above.'));
-      return;
-    }
-    books.forEach((b, i) => {
+    const reading = books.filter((b) => b.status !== 'finished');
+    const done = books.filter((b) => b.status === 'finished')
+      .sort((x, y) => (y.finished || '').localeCompare(x.finished || ''));
+    $('tabReading').textContent = 'Reading (' + reading.length + ')';
+    $('tabDone').textContent = 'Completed (' + done.length + ')';
+    $('tabReading').setAttribute('aria-pressed', tab === 'reading');
+    $('tabDone').setAttribute('aria-pressed', tab === 'done');
+    $('readingView').hidden = tab !== 'reading';
+    $('doneView').hidden = tab !== 'done';
+    drawReading(reading);
+    drawDone(done);
+  }
+
+  function setPage(b, n) {
+    b.page = Math.max(0, Math.min(b.pages, n));
+    save(); render();
+    if (b.page >= b.pages) openFinish(b);         // last page reached: ask for rating and review
+  }
+
+  function drawReading(list) {
+    const ul = $('list'); ul.textContent = '';
+    if (!list.length) { ul.append(el('p', { className:'mute' }, 'Nothing in progress. Add a book above.')); return; }
+    list.forEach((b) => {
       const pct = Math.min(100, Math.round(100 * b.page / b.pages));
       const li = el('li');
       li.append(el('strong', {}, b.title));
-      li.append(el('div', { className:'mute' },
-        `Page ${b.page} of ${b.pages} (${pct}%)` + (b.page >= b.pages ? ', finished' : '')));
-
-      const bar = el('div', { className:'bar' });
-      const fill = el('div'); fill.style.width = pct + '%';
-      bar.append(fill); li.append(bar);
+      li.append(el('div', { className:'mute' }, `Page ${b.page} of ${b.pages} (${pct}%)`));
+      const bar = el('div', { className:'bar' }), fill = el('div');
+      fill.style.width = pct + '%'; bar.append(fill); li.append(bar);
 
       const row = el('div', { className:'row' });
       const input = el('input', { type:'number', min:0, max:b.pages, value:b.page });
-      input.addEventListener('change', () => {
-        b.page = Math.max(0, Math.min(b.pages, Number(input.value) || 0));
-        save(); render();
-      });
+      input.addEventListener('change', () => setPage(b, Number(input.value) || 0));
       const plus = el('button', {}, '+10 pages');
-      plus.addEventListener('click', () => { b.page = Math.min(b.pages, b.page + 10); save(); render(); });
+      plus.addEventListener('click', () => setPage(b, b.page + 10));
+      const fin = el('button', {}, 'Completed');
+      fin.addEventListener('click', () => openFinish(b));
       const del = el('button', {}, 'Remove');
-      del.addEventListener('click', () => { books.splice(i, 1); save(); render(); });
-      row.append(input, plus, del); li.append(row);
-      list.append(li);
+      del.addEventListener('click', () => remove(b));
+      row.append(input, plus, fin, del); li.append(row); ul.append(li);
     });
   }
 
-  document.getElementById('add').addEventListener('submit', (e) => {
+  function drawDone(list) {
+    const ul = $('doneList'); ul.textContent = '';
+    if (!list.length) { ul.append(el('p', { className:'mute' }, 'No completed books yet.')); return; }
+    list.forEach((b) => {
+      const li = el('li'), top = el('div', { className:'top' }), left = el('div');
+      left.append(el('strong', {}, b.title));
+      left.append(el('div', { className:'mute' }, b.pages + ' pages' + (b.finished ? ', finished ' + fmtDate(b.finished) : '')));
+      top.append(left, b.rating == null ? el('div', { className:'score none' }, 'Not rated')
+                                        : el('div', { className:'score' }, b.rating + '/10'));
+      li.append(top);
+      if (b.review) li.append(el('p', { className:'review' }, b.review));
+
+      const row = el('div', { className:'row' });
+      const edit = el('button', {}, 'Edit rating and review');
+      edit.addEventListener('click', () => openFinish(b));
+      const back = el('button', {}, 'Back to reading');
+      back.addEventListener('click', () => { b.status = 'reading'; b.finished = null; tab = 'reading'; save(); render(); });
+      const del = el('button', {}, 'Remove');
+      del.addEventListener('click', () => remove(b));
+      row.append(edit, back, del); li.append(row); ul.append(li);
+    });
+  }
+
+  // The completion screen: a dialog with a 0 to 10 rating and a short review, both optional
+  const dlg = $('finish');
+  function drawRating() {
+    const box = $('rate'); box.textContent = '';
+    for (let i = 0; i <= 10; i++) {
+      const btn = el('button', { type:'button', className:'rb' }, String(i));
+      btn.setAttribute('aria-pressed', pickedRating === i);
+      btn.addEventListener('click', () => { pickedRating = pickedRating === i ? null : i; drawRating(); });  // tap again to clear
+      box.append(btn);
+    }
+  }
+  function openFinish(b) {
+    if (dlg.open) return;
+    finishing = b; pickedRating = b.rating == null ? null : b.rating;
+    $('finishTitle').textContent = b.title;
+    $('review').value = b.review || '';
+    drawRating(); dlg.showModal();
+  }
+  $('saveFinish').addEventListener('click', () => {
+    const b = finishing;
+    if (!b) return;
+    b.status = 'finished'; b.page = b.pages; b.finished = b.finished || today();
+    b.rating = pickedRating; b.review = $('review').value.trim() || null;
+    finishing = null; dlg.close(); tab = 'done'; save(); render();
+  });
+  $('cancelFinish').addEventListener('click', () => { finishing = null; dlg.close(); });
+
+  $('tabReading').addEventListener('click', () => { tab = 'reading'; render(); });
+  $('tabDone').addEventListener('click', () => { tab = 'done'; render(); });
+
+  $('add').addEventListener('submit', (e) => {
     e.preventDefault();
-    const title = document.getElementById('title').value.trim();
-    const pages = Number(document.getElementById('pages').value);
+    const title = $('title').value.trim();
+    const pages = Number($('pages').value);
     if (!title || !pages) return;
-    books.unshift({ title, pages, page: 0 });
-    save(); render();
+    books.unshift({ title, pages, page: 0, status: 'reading', finished: null, rating: null, review: null });
+    tab = 'reading'; save(); render();
     e.target.reset();
   });
 
